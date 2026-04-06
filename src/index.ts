@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import type { Context } from 'hono'
+import { generate as generateJsonSchema } from 'json-schema-faker'
 import responses from '../data/responses.json'
 
 type ThinkingMode = 'enabled' | 'disabled'
@@ -14,6 +15,7 @@ interface ChatCompletionRequestBody {
   messages?: ChatMessageParam[]
   stream?: boolean
   temperature?: number
+  response_format?: unknown
   thinking?: {
     type?: ThinkingMode | string
   }
@@ -54,8 +56,15 @@ interface ChatCompletionChunk {
       content?: string
       reasoning_content?: string
     }
+    logprobs?: null
     finish_reason: 'stop' | null
   }>
+  usage?: {
+    prompt_tokens?: number
+    completion_tokens?: number
+    total_tokens?: number
+    [key: string]: unknown
+  }
 }
 
 const app = new Hono()
@@ -140,6 +149,63 @@ const getThinkingEnabled = (body: ChatCompletionRequestBody): boolean => {
   return typeof body.model === 'string' && body.model.includes('reasoner')
 }
 
+const getResponseFormatType = (
+  responseFormat: unknown,
+): 'text' | 'json_object' | null => {
+  if (responseFormat == null) {
+    return 'text'
+  }
+
+  if (!isRecord(responseFormat)) {
+    return null
+  }
+
+  const responseFormatType = responseFormat.type
+
+  if (responseFormatType == null || responseFormatType === 'text') {
+    return 'text'
+  }
+
+  if (responseFormatType === 'json_object') {
+    return 'json_object'
+  }
+
+  return null
+}
+
+const buildResponseContent = async (
+  responseText: string,
+  responseFormatType: 'text' | 'json_object',
+): Promise<string> => {
+  if (responseFormatType === 'json_object') {
+    try {
+      const generatedJson = await generateJsonSchema({
+        type: 'object',
+        additionalProperties: false,
+        required: ['response'],
+        properties: {
+          response: {
+            type: 'string',
+            enum: [responseText],
+          },
+        },
+      })
+
+      if (typeof generatedJson === 'string') {
+        return generatedJson
+      }
+
+      return JSON.stringify(generatedJson)
+    } catch {
+      return JSON.stringify({
+        response: responseText,
+      })
+    }
+  }
+
+  return responseText
+}
+
 const buildCompletionResponse = (
   body: ChatCompletionRequestBody,
   responseText: string,
@@ -181,8 +247,9 @@ const buildChunk = (
   model: string,
   delta: ChatCompletionChunk['choices'][number]['delta'],
   finishReason: ChatCompletionChunk['choices'][number]['finish_reason'],
+  usage?: ChatCompletionChunk['usage'],
 ): ChatCompletionChunk => {
-  return {
+  const chunk: ChatCompletionChunk = {
     id,
     object: 'chat.completion.chunk',
     created,
@@ -191,10 +258,18 @@ const buildChunk = (
       {
         index: 0,
         delta,
+        logprobs: null,
         finish_reason: finishReason,
       },
     ],
   }
+
+  if (usage) {
+    // @ts-ignore allow attaching usage
+    chunk.usage = usage
+  }
+
+  return chunk
 }
 
 const encodeSseData = (payload: unknown): Uint8Array => {
@@ -208,8 +283,10 @@ const encodeSseDone = (): Uint8Array => {
 const streamCompletion = (
   request: Request,
   body: ChatCompletionRequestBody,
-  responseText: string,
+  responseContent: string,
   reasoningContent: string | undefined,
+  responseFormatType: 'text' | 'json_object',
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number },
 ): Response => {
   const model = typeof body.model === 'string' && body.model.trim().length > 0
     ? body.model
@@ -223,7 +300,8 @@ const streamCompletion = (
     start(controller) {
       const run = async (): Promise<void> => {
         try {
-          controller.enqueue(encodeSseData(buildChunk(id, created, model, { role: 'assistant' }, null)))
+          // 首包：role + 空 content，符合示例
+          controller.enqueue(encodeSseData(buildChunk(id, created, model, { role: 'assistant', content: '' }, null)))
 
           const segments: Array<{ field: 'reasoning_content' | 'content'; text: string }> = []
 
@@ -231,32 +309,54 @@ const streamCompletion = (
             segments.push({ field: 'reasoning_content', text: reasoningContent })
           }
 
-          segments.push({ field: 'content', text: responseText })
+          segments.push({ field: 'content', text: responseContent })
 
-          let isFirstCharacter = true
+          let isFirstPiece = true
 
           for (const segment of segments) {
-            for (const character of segment.text) {
-              if (signal.aborted) {
-                controller.close()
-                return
+            if (signal.aborted) break
+
+            if (responseFormatType === 'json_object') {
+              // JSON 模式：按字符流出（示例中逐字符）
+              for (const ch of Array.from(segment.text)) {
+                if (signal.aborted) break
+                if (!isFirstPiece) await sleep(STREAM_DELAY_MS)
+
+                const delta = segment.field === 'content'
+                  ? { content: ch }
+                  : { reasoning_content: ch }
+
+                controller.enqueue(encodeSseData(buildChunk(id, created, model, delta, null)))
+                isFirstPiece = false
+              }
+            } else {
+              // 文本模式：按单词/块分片，保留前导空格（如示例中的 " How"）
+              // 如果文本包含空白字符，按单词/块分片（保留前导空格）。
+              // 否则（如中文）按字符分片以获得更平滑的流式体验。
+              let tokens: string[]
+              if (/\s/.test(segment.text)) {
+                tokens = Array.from(segment.text.match(/(?:\s+)?\S+/g) || [segment.text])
+              } else {
+                tokens = Array.from(segment.text)
               }
 
-              if (!isFirstCharacter) {
-                await sleep(STREAM_DELAY_MS)
+              for (const token of tokens) {
+                if (signal.aborted) break
+                if (!isFirstPiece) await sleep(STREAM_DELAY_MS)
+
+                const delta = segment.field === 'content'
+                  ? { content: token }
+                  : { reasoning_content: token }
+
+                controller.enqueue(encodeSseData(buildChunk(id, created, model, delta, null)))
+                isFirstPiece = false
               }
-
-              const delta = segment.field === 'content'
-                ? { content: character }
-                : { reasoning_content: character }
-
-              controller.enqueue(encodeSseData(buildChunk(id, created, model, delta, null)))
-              isFirstCharacter = false
             }
           }
 
           if (!signal.aborted) {
-            controller.enqueue(encodeSseData(buildChunk(id, created, model, {}, 'stop')))
+            // 结束包：空 delta + finish_reason stop，并附带 usage
+            controller.enqueue(encodeSseData(buildChunk(id, created, model, {}, 'stop', usage)))
             controller.enqueue(encodeSseDone())
             controller.close()
           }
@@ -342,14 +442,39 @@ const handleChatCompletions = async (c: Context) => {
     )
   }
 
+  const responseFormatType = getResponseFormatType(body.response_format)
+
+  if (responseFormatType === null) {
+    return c.json(
+      {
+        error: {
+          message: 'Unsupported response_format. Use {"type":"text"} or {"type":"json_object"}.',
+          type: 'invalid_request_error',
+          param: 'response_format',
+          code: null,
+        },
+      },
+      400,
+    )
+  }
+
   const responseText = pickResponseText()
+  const responseContent = await buildResponseContent(responseText, responseFormatType)
   const reasoningContent = getThinkingEnabled(body) ? THOUGHT_CONTENT : undefined
 
   if (body.stream === true) {
-    return streamCompletion(c.req.raw, body, responseText, reasoningContent)
+    const promptTokens = countPromptTokens(body.messages)
+    const completionTokens = normalizeContent(responseContent).length + normalizeContent(reasoningContent).length
+    const usage = {
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      total_tokens: promptTokens + completionTokens,
+    }
+
+    return streamCompletion(c.req.raw, body, responseContent, reasoningContent, responseFormatType, usage)
   }
 
-  return c.json(buildCompletionResponse(body, responseText, reasoningContent))
+  return c.json(buildCompletionResponse(body, responseContent, reasoningContent))
 }
 
 app.get('/', (c) => {
