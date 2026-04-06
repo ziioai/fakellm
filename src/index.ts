@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import type { Context } from 'hono'
+import { cors } from 'hono/cors'
 import { generate as generateJsonSchema } from 'json-schema-faker'
 import responses from '../data/responses.json'
 
@@ -73,12 +74,33 @@ const DEFAULT_MODEL = 'fakellm-f0-lite'
 const THOUGHT_CONTENT = '我得好好想一想...啊！有了！就这么回复——'
 const STREAM_DELAY_MS = 5
 const MODEL_LIST = ['fakellm-f0-lite', 'fakellm-f0-pro']
+const CORS_ALLOWLIST = new Set([
+  'https://ziioai.github.io',
+  'https://nex-world.github.io',
+  'https://nexworld.wiki',
+])
 
 const RESPONSE_POOL = Array.isArray(responses)
   ? responses.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
   : []
 
 const encoder = new TextEncoder()
+
+app.use(
+  '*',
+  cors({
+    origin: (origin) => {
+      if (origin == null) {
+        return ''
+      }
+
+      return CORS_ALLOWLIST.has(origin) ? origin : ''
+    },
+    allowMethods: ['GET', 'POST', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'Authorization', 'Accept', 'Origin', 'X-Requested-With'],
+    maxAge: 86400,
+  }),
+)
 
 const createId = (prefix: string): string => {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
