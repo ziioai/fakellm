@@ -1,5 +1,7 @@
 # fakellm-worker
 
+![FakeLLM · 模拟大模型 API，调试流式响应](./docs/assets/readme-zh-CN.jpg)
+
 fakellm-worker 是一个跑在 Cloudflare Workers 上的“假大模型”。
 
 它不是为了生成最聪明的答案，而是为了把“像真的一样”的 LLM API 体验搬到你手边：你可以拿它接前端、接 SDK、接代理层、接流式渲染，也可以用它做演示、联调和回归测试。换句话说，它像一个可控的舞台道具，外表是大模型，内部却完全由你掌控。
